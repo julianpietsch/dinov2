@@ -170,6 +170,13 @@ class SSLMetaArch(nn.Module):
         n_local_crops = self.cfg.crops.local_crops_number
 
         global_crops = images["collated_global_crops"].cuda(non_blocking=True)
+        # H2 (tissue-DINO): optional separate teacher view tensor.  Default-neutral:
+        # when the key is absent, global_crops_teacher is global_crops — byte-identical
+        # to stock.  Enabled only when collate_tissuedino(separate_teacher_view=True).
+        if "collated_global_crops_teacher" in images:
+            global_crops_teacher = images["collated_global_crops_teacher"].cuda(non_blocking=True)
+        else:
+            global_crops_teacher = global_crops
         local_crops = images["collated_local_crops"].cuda(non_blocking=True)
 
         masks = images["collated_masks"].cuda(non_blocking=True)
@@ -191,7 +198,7 @@ class SSLMetaArch(nn.Module):
         # teacher output
         @torch.no_grad()
         def get_teacher_output():
-            x, n_global_crops_teacher = global_crops, n_global_crops
+            x, n_global_crops_teacher = global_crops_teacher, n_global_crops
             teacher_backbone_output_dict = self.teacher.backbone(x, is_training=True)
             teacher_cls_tokens = teacher_backbone_output_dict["x_norm_clstoken"]
             teacher_cls_tokens = teacher_cls_tokens.chunk(n_global_crops_teacher)
