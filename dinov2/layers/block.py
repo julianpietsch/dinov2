@@ -310,7 +310,11 @@ class NestedTensorBlock(Block):
             return super().forward(x_or_x_list)
         elif isinstance(x_or_x_list, list):
             if not XFORMERS_AVAILABLE:
-                raise AssertionError("xFormers is required for using nested tensors")
+                # xFormers-optional path (H1): DINO multi-crop has only two sequence
+                # lengths (globals, locals), each an internally-uniform dense group, so
+                # run each group through the stock dense Block.forward (native SDPA) with
+                # zero padding waste — instead of the xFormers block-diagonal packing.
+                return [super(NestedTensorBlock, self).forward(x) for x in x_or_x_list]
             return self.forward_nested(x_or_x_list)
         else:
             raise AssertionError

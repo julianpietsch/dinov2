@@ -21,11 +21,46 @@ from dinov2.models.vision_transformer import BlockChunk
 
 try:
     from xformers.ops import fmha
+
+    XFORMERS_AVAILABLE = True
 except ImportError:
-    raise AssertionError("xFormers is required for training")
+    # xFormers-optional path (H1): training falls back to dense SDPA (e.g. on
+    # Blackwell, which has no xFormers wheels). Default-neutral: when xFormers is
+    # installed, XFORMERS_AVAILABLE is True and the stock paths run unchanged.
+    fmha = None
+    XFORMERS_AVAILABLE = False
 
 
 logger = logging.getLogger("dinov2")
+
+if not XFORMERS_AVAILABLE:
+    logger.warning(
+        "xFormers unavailable; using dense SDPA training path",
+        extra={"event": "train.xformers_disabled"},
+    )
+
+
+def _student_head_forward(head: nn.Module, inputs_for_student_head_list: list) -> list:
+    """Apply a per-token MLP head to a list of (1, n_i, dim) token groups.
+
+    Packs via the xFormers ``BlockDiagonalMask`` when available (stock,
+    byte-identical); otherwise applies the head independently per group. The two
+    are mathematically identical because the head is a per-token MLP (no
+    across-token ops); per-group application is used for the dense path because it
+    is byte-identical to calling ``head(x)`` on each element, whereas concatenating
+    would change the floating-point reduction order.
+
+    Args:
+        head: A per-token MLP head (e.g. ``DINOHead`` with ``use_bn=False``).
+        inputs_for_student_head_list: List of ``(1, n_i, dim)`` tensors.
+
+    Returns:
+        List of ``(1, n_i, out_dim)`` tensors in the same order as the inputs.
+    """
+    if XFORMERS_AVAILABLE:
+        attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
+        return attn_bias.split(head(cat_inputs))
+    return [head(x) for x in inputs_for_student_head_list]
 
 
 class SSLMetaArch(nn.Module):
@@ -262,8 +297,7 @@ class SSLMetaArch(nn.Module):
                 ]
 
         # 2: run
-        _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
-        outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
+        outputs_list = _student_head_forward(self.student.dino_head, inputs_for_student_head_list)
 
         # 3a: local crops cls tokens
         student_local_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)
