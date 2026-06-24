@@ -110,13 +110,19 @@ def build_schedulers(cfg):
     )
 
 
-def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr):
+def apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, freeze_gate=None, iteration=None):
+    # H4: optional freeze_gate(layer_id, iteration) -> float multiplies the effective lr.
+    # When freeze_gate is None (default) the function is byte-identical to the stock path.
     for param_group in optimizer.param_groups:
         is_last_layer = param_group["is_last_layer"]
         lr_multiplier = param_group["lr_multiplier"]
         wd_multiplier = param_group["wd_multiplier"]
         param_group["weight_decay"] = wd * wd_multiplier
-        param_group["lr"] = (last_layer_lr if is_last_layer else lr) * lr_multiplier
+        base = (last_layer_lr if is_last_layer else lr) * lr_multiplier
+        if freeze_gate is not None and iteration is not None:
+            param_group["lr"] = base * freeze_gate(param_group.get("layer_id"), iteration)
+        else:
+            param_group["lr"] = base
 
 
 def do_test(cfg, model, iteration):
