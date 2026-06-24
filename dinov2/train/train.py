@@ -27,6 +27,25 @@ torch.backends.cuda.matmul.allow_tf32 = True  # PyTorch 1.12 sets this to False 
 logger = logging.getLogger("dinov2")
 
 
+class _TransformedDataset:
+    """Lazily apply a per-sample transform over an injected dataset (tissue-DINO H4 wiring).
+
+    Used only by do_train when BOTH a prebuilt ``dataset`` and a ``data_transform`` are
+    injected, so the two injection points compose without re-running ``make_dataset``.
+    Default (un-injected) training never constructs this wrapper.
+    """
+
+    def __init__(self, dataset, transform):
+        self._dataset = dataset
+        self._transform = transform
+
+    def __len__(self):
+        return len(self._dataset)
+
+    def __getitem__(self, index):
+        return self._transform(self._dataset[index])
+
+
 def get_args_parser(add_help: bool = True):
     parser = argparse.ArgumentParser("DINOv2 training", add_help=add_help)
     parser.add_argument("--config-file", default="", metavar="FILE", help="path to config file")
@@ -137,7 +156,23 @@ def do_test(cfg, model, iteration):
         torch.save({"teacher": new_state_dict}, teacher_ckp_path)
 
 
-def do_train(cfg, model, resume=False):
+def do_train(
+    cfg,
+    model,
+    resume=False,
+    *,
+    data_transform=None,
+    collate_fn=None,
+    dataset=None,
+    progress_counter=None,
+    freeze_gate=None,
+    eval_hook=None,
+):
+    # H4/Stage-5 injection points (tissue-DINO). All keyword-only and default None, so an
+    # un-injected call is byte-identical to stock: data_transform/collate_fn/dataset override
+    # the stock construction below; progress_counter.value is bumped each step (feeds the
+    # worker-side augmentation ramps); freeze_gate is forwarded to apply_optim_scheduler; and
+    # eval_hook(model, iteration) runs at the eval cadence in place of stock do_test.
     model.train()
     inputs_dtype = torch.half
     fp16_scaler = model.fp16_scaler  # for mixed precision training
@@ -178,39 +213,49 @@ def do_train(cfg, model, resume=False):
         max_num_patches=0.5 * img_size // patch_size * img_size // patch_size,
     )
 
-    if cfg.train.cell_augmentation:
-        data_transform = CellAugmentationDINO(
-            cfg.crops.global_crops_scale,
-            cfg.crops.local_crops_scale,
-            cfg.crops.local_crops_number,
-            global_crops_size=cfg.crops.global_crops_size,
-            local_crops_size=cfg.crops.local_crops_size,
-        )
-    else:
-        data_transform = DataAugmentationDINO(
-            cfg.crops.global_crops_scale,
-            cfg.crops.local_crops_scale,
-            cfg.crops.local_crops_number,
-            global_crops_size=cfg.crops.global_crops_size,
-            local_crops_size=cfg.crops.local_crops_size,
-        )
+    # An injected data_transform overrides the stock construction; the stock transform is
+    # only built when neither it nor a prebuilt dataset is injected (the dataset carries its
+    # own transform in the injected path).
+    if data_transform is None and dataset is None:
+        if cfg.train.cell_augmentation:
+            data_transform = CellAugmentationDINO(
+                cfg.crops.global_crops_scale,
+                cfg.crops.local_crops_scale,
+                cfg.crops.local_crops_number,
+                global_crops_size=cfg.crops.global_crops_size,
+                local_crops_size=cfg.crops.local_crops_size,
+            )
+        else:
+            data_transform = DataAugmentationDINO(
+                cfg.crops.global_crops_scale,
+                cfg.crops.local_crops_scale,
+                cfg.crops.local_crops_number,
+                global_crops_size=cfg.crops.global_crops_size,
+                local_crops_size=cfg.crops.local_crops_size,
+            )
 
-    collate_fn = partial(
-        collate_data_and_cast,
-        mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
-        mask_probability=cfg.ibot.mask_sample_probability,
-        n_tokens=n_tokens,
-        mask_generator=mask_generator,
-        dtype=inputs_dtype,
-    )
+    if collate_fn is None:
+        collate_fn = partial(
+            collate_data_and_cast,
+            mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
+            mask_probability=cfg.ibot.mask_sample_probability,
+            n_tokens=n_tokens,
+            mask_generator=mask_generator,
+            dtype=inputs_dtype,
+        )
 
     # setup data loader
 
-    dataset = make_dataset(
-        dataset_str=cfg.train.dataset_path,
-        transform=data_transform,
-        target_transform=lambda _: (),
-    )
+    if dataset is None:
+        dataset = make_dataset(
+            dataset_str=cfg.train.dataset_path,
+            transform=data_transform,
+            target_transform=lambda _: (),
+        )
+    elif data_transform is not None:
+        # An injected dataset combined with an injected transform: apply the transform per
+        # sample so the two injection points compose (stock make_dataset is bypassed).
+        dataset = _TransformedDataset(dataset, data_transform)
     # sampler_type = SamplerType.INFINITE
     sampler_type = SamplerType.SHARDED_INFINITE
     data_loader = make_data_loader(
@@ -245,6 +290,11 @@ def do_train(cfg, model, resume=False):
         if iteration > max_iter:
             return
 
+        # Publish the current step to the shared progress counter so the worker-side
+        # augmentation ramps track training progress (a few-batch prefetch lag is accepted).
+        if progress_counter is not None:
+            progress_counter.value = iteration
+
         # apply schedules
 
         lr = lr_schedule[iteration]
@@ -252,7 +302,7 @@ def do_train(cfg, model, resume=False):
         mom = momentum_schedule[iteration]
         teacher_temp = teacher_temp_schedule[iteration]
         last_layer_lr = last_layer_lr_schedule[iteration]
-        apply_optim_scheduler(optimizer, lr, wd, last_layer_lr)
+        apply_optim_scheduler(optimizer, lr, wd, last_layer_lr, freeze_gate=freeze_gate, iteration=iteration)
 
         # compute losses
 
@@ -300,7 +350,10 @@ def do_train(cfg, model, resume=False):
         # checkpointing and testing
 
         if cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0:
-            do_test(cfg, model, f"training_{iteration}")
+            if eval_hook is not None:
+                eval_hook(model, iteration)
+            else:
+                do_test(cfg, model, f"training_{iteration}")
             torch.cuda.synchronize()
         periodic_checkpointer.step(iteration)
 

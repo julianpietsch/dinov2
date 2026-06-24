@@ -147,6 +147,11 @@ class SSLMetaArch(nn.Module):
 
         self.need_to_synchronize_fsdp_streams = True
 
+        # H3 (tissue-DINO): auxiliary-loss registry. Empty by default => no numerical change
+        # and no new loss_dict key. A later plan registers {name: (weight, fn)} here (e.g. the
+        # dense dihedral-equivariance loss) without further meta-arch surgery.
+        self.aux_losses: dict = {}
+
         self.student = nn.ModuleDict(student_model_dict)
         self.teacher = nn.ModuleDict(teacher_model_dict)
 
@@ -379,6 +384,16 @@ class SSLMetaArch(nn.Module):
 
             # accumulate loss
             loss_accumulator += self.ibot_loss_weight * ibot_patch_loss
+
+        # H3 (tissue-DINO): auxiliary-loss registry. Empty by default => no-op (no new
+        # loss_dict key, no numerical change). Each registered (weight, fn) is weight-gated,
+        # added to the optimised loss, and logged under its name for display.
+        for aux_name, (aux_weight, aux_fn) in self.aux_losses.items():
+            aux_term = aux_weight * aux_fn(
+                student_global_backbone_output_dict, teacher_dino_softmaxed_centered_list, images
+            )
+            loss_dict[aux_name] = aux_term
+            loss_accumulator = loss_accumulator + aux_term
 
         self.backprop_loss(loss_accumulator)
 
