@@ -401,12 +401,32 @@ class SSLMetaArch(nn.Module):
 
         return loss_dict
 
+    # FSDP stream handles set per state by torch >= 2.0 (`_init_streams`), which
+    # replaced the single `_streams` dict this method was written against.
+    _FSDP_STREAM_ATTRS = (
+        "_default_stream",
+        "_unshard_stream",
+        "_post_backward_stream",
+        "_pre_unshard_stream",
+        "_all_reduce_stream",
+    )
+
     def fsdp_synchronize_streams(self):
         if self.need_to_synchronize_fsdp_streams:
             torch.cuda.synchronize()
-            self.student.dino_head._streams = (
-                self.teacher.dino_head._streams
-            ) = self.student.backbone._streams = self.teacher.backbone._streams
+            roots = (self.student.dino_head, self.teacher.dino_head, self.student.backbone)
+            source = self.teacher.backbone
+            if hasattr(source, "_streams"):  # torch < 2.0: one shared dict per root
+                for root in roots:
+                    root._streams = source._streams
+            else:
+                # torch >= 2.0: each root copied its streams to every nested FSDP unit at
+                # lazy init, so share them on all states, not on the root alone.
+                streams = {name: getattr(source, name) for name in self._FSDP_STREAM_ATTRS}
+                for root in roots:
+                    for state in root._all_fsdp_states:
+                        for name, stream in streams.items():
+                            setattr(state, name, stream)
             self.need_to_synchronize_fsdp_streams = False
 
     def update_teacher(self, m):
