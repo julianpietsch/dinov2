@@ -115,6 +115,12 @@ class FSDPCheckpointer(Checkpointer):
         with FSDP.state_dict_type(self.model, StateDictType.LOCAL_STATE_DICT):
             return super().load(*args, **kwargs)
 
+    def _load_file(self, f: str) -> Any:
+        # These are our own training checkpoints, which carry non-tensor state (numpy
+        # scalars). torch >= 2.6 defaults torch.load to weights_only=True and rejects
+        # them, so resume fails; this restores the pre-2.6 default on this path only.
+        return torch.load(f, map_location=torch.device("cpu"), weights_only=False)
+
     def has_checkpoint(self) -> bool:
         """
         Returns:
