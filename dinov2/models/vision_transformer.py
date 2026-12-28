@@ -42,6 +42,22 @@ class BlockChunk(nn.ModuleList):
         return x
 
 
+def checkpoint_blocks(backbone):
+    """Wrap every transformer block of a ViT for activation checkpointing, in place.
+
+    Non-reentrant, because the blocks take lists of crops; the RNG state is preserved
+    (PyTorch's default), so stochastic depth drops the same samples in the recomputation.
+    Wrap before FSDP. State-dict keys are unchanged; parameter names gain a
+    ``_checkpoint_wrapped_module.`` component.
+    """
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+    for blocks in backbone.blocks if backbone.chunked_blocks else [backbone.blocks]:
+        for i, block in enumerate(blocks):
+            if not isinstance(block, nn.Identity):  # BlockChunk pads with identities
+                blocks[i] = checkpoint_wrapper(block)
+
+
 class DinoVisionTransformer(nn.Module):
     def __init__(
         self,

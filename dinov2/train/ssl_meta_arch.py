@@ -16,7 +16,7 @@ from dinov2.utils.utils import has_batchnorms
 from dinov2.utils.param_groups import get_params_groups_with_decay, fuse_params_groups
 from dinov2.fsdp import get_fsdp_wrapper, ShardedGradScaler, get_fsdp_modules, reshard_fsdp_model
 
-from dinov2.models.vision_transformer import BlockChunk
+from dinov2.models.vision_transformer import BlockChunk, checkpoint_blocks
 
 
 try:
@@ -152,6 +152,14 @@ class SSLMetaArch(nn.Module):
         # dense dihedral-equivariance loss) without further meta-arch surgery.
         self.aux_losses: dict = {}
 
+        # Teacher-output sums of the current gradient-accumulation window (see update_center).
+        self._center_sums: dict = {}
+
+        if cfg.train.activation_checkpointing:
+            # Before FSDP wrapping. Student only: the teacher runs without gradients.
+            logger.info("OPTIONS -- activation checkpointing on the student backbone blocks")
+            checkpoint_blocks(student_backbone)
+
         self.student = nn.ModuleDict(student_model_dict)
         self.teacher = nn.ModuleDict(teacher_model_dict)
 
@@ -169,7 +177,31 @@ class SSLMetaArch(nn.Module):
         else:
             loss.backward()
 
-    def forward_backward(self, images, teacher_temp):
+    @torch.no_grad()
+    def update_center(self, loss_module, teacher_output, micro_step=0, accum_steps=1):
+        """Queue the centre update: once per optimizer step, whatever the number of micro-batches.
+
+        The loss modules update their centre on every ``update_center`` call, so k micro-batches
+        would apply k EMA updates per step. With accumulation the teacher outputs are averaged
+        (per token, as in one large batch) and the update is queued on the last micro-batch.
+        """
+        if accum_steps == 1:
+            loss_module.update_center(teacher_output)
+            return
+        if micro_step == 0:
+            self._center_sums.pop(loss_module, None)  # leftovers of an interrupted step
+        tokens = teacher_output.flatten(0, -2)
+        total, count = self._center_sums.get(loss_module, (0.0, 0))
+        total, count = total + tokens.sum(dim=0, dtype=torch.float32), count + len(tokens)
+        self._center_sums[loss_module] = (total, count)
+        if micro_step == accum_steps - 1:
+            del self._center_sums[loss_module]
+            loss_module.update_center((total / count).view(*[1] * (teacher_output.dim() - 1), -1))
+
+    def forward_backward(self, images, teacher_temp, micro_step=0, accum_steps=1):
+        # With gradient accumulation this is called once per micro-batch (micro_step =
+        # 0 .. accum_steps - 1) and the losses are averaged over them; the caller zeroes the
+        # gradients and steps the optimizer. The defaults are the stock single-batch step.
         n_global_crops = 2
         assert n_global_crops == 2
         n_local_crops = self.cfg.crops.local_crops_number
@@ -247,14 +279,19 @@ class SSLMetaArch(nn.Module):
                 teacher_dino_softmaxed_centered_list = self.dino_loss.softmax_center_teacher(
                     teacher_cls_tokens_after_head, teacher_temp=teacher_temp
                 ).view(n_global_crops_teacher, -1, *teacher_cls_tokens_after_head.shape[1:])
-                self.dino_loss.update_center(teacher_cls_tokens_after_head)
+                self.update_center(self.dino_loss, teacher_cls_tokens_after_head, micro_step, accum_steps)
                 if do_ibot:
                     masked_teacher_patch_tokens_after_head = masked_teacher_patch_tokens_after_head.unsqueeze(0)
                     masked_teacher_ibot_softmaxed_centered = self.ibot_patch_loss.softmax_center_teacher(
                         masked_teacher_patch_tokens_after_head[:, :n_masked_patches], teacher_temp=teacher_temp
                     )
                     masked_teacher_ibot_softmaxed_centered = masked_teacher_ibot_softmaxed_centered.squeeze(0)
-                    self.ibot_patch_loss.update_center(masked_teacher_patch_tokens_after_head[:n_masked_patches])
+                    self.update_center(
+                        self.ibot_patch_loss,
+                        masked_teacher_patch_tokens_after_head[:n_masked_patches],
+                        micro_step,
+                        accum_steps,
+                    )
 
             elif self.cfg.train.centering == "sinkhorn_knopp":
                 teacher_dino_softmaxed_centered_list = self.dino_loss.sinkhorn_knopp_teacher(
@@ -395,6 +432,8 @@ class SSLMetaArch(nn.Module):
             loss_dict[aux_name] = aux_term
             loss_accumulator = loss_accumulator + aux_term
 
+        if accum_steps > 1:
+            loss_accumulator = loss_accumulator / accum_steps
         self.backprop_loss(loss_accumulator)
 
         self.fsdp_synchronize_streams()

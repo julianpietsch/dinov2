@@ -69,6 +69,7 @@ train:
   cache_dataset: true
   centering: "centering" # or "sinkhorn_knopp"
   cell_augmentation: false
+  activation_checkpointing: false # recompute each student block in the backward pass (less memory, more compute)
 student:
   arch: vit_large
   patch_size: 16
@@ -96,6 +97,7 @@ teacher:
   channel_adaptive: false
 optim:
   epochs: 100
+  accum_steps: 1 # micro-batches (of train.batch_size_per_gpu) per optimizer step; every schedule counts optimizer steps
   weight_decay: 0.04
   weight_decay_end: 0.4
   base_lr: 0.004  # learning rate for a batch size of 1024

@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from functools import partial
+from itertools import islice
 
 from fvcore.common.checkpoint import PeriodicCheckpointer
 import torch
@@ -156,6 +157,25 @@ def do_test(cfg, model, iteration):
         torch.save({"teacher": new_state_dict}, teacher_ckp_path)
 
 
+def _micro_batches(data_loader, accum_steps):
+    """Group a data loader's batches into lists of ``accum_steps`` (one list per optimizer step)."""
+    batches = iter(data_loader)
+    while len(group := list(islice(batches, accum_steps))) == accum_steps:
+        yield group
+
+
+def _forward_backward_accumulated(model, batches, teacher_temp):
+    """Accumulate gradients over the micro-batches of one optimizer step; return the mean losses."""
+    totals = {}
+    for micro_step, data in enumerate(batches):
+        loss_dict = model.forward_backward(
+            data, teacher_temp=teacher_temp, micro_step=micro_step, accum_steps=len(batches)
+        )
+        for k, v in loss_dict.items():
+            totals[k] = totals.get(k, 0.0) + v.detach() / len(batches)
+    return totals
+
+
 def do_train(
     cfg,
     model,
@@ -279,14 +299,23 @@ def do_train(
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
     header = "Training"
 
+    # Gradient accumulation: an iteration stays one optimizer step (schedules, progress counter,
+    # freeze gate, evaluation and checkpoints all count steps) and consumes accum_steps batches.
+    accum_steps = cfg.optim.accum_steps
+    if accum_steps < 1:
+        raise ValueError(f"optim.accum_steps must be at least 1, got {accum_steps}")
+
     for data in metric_logger.log_every(
-        data_loader,
+        data_loader if accum_steps == 1 else _micro_batches(data_loader, accum_steps),
         10,
         header,
         max_iter,
         start_iter,
     ):
-        current_batch_size = data["collated_global_crops"].shape[0] / 2
+        if accum_steps == 1:
+            current_batch_size = data["collated_global_crops"].shape[0] / 2
+        else:
+            current_batch_size = sum(d["collated_global_crops"].shape[0] / 2 for d in data)
         if iteration > max_iter:
             return
 
@@ -307,7 +336,10 @@ def do_train(
         # compute losses
 
         optimizer.zero_grad(set_to_none=True)
-        loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
+        if accum_steps == 1:
+            loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
+        else:
+            loss_dict = _forward_backward_accumulated(model, data, teacher_temp)
 
         # clip gradients
 
