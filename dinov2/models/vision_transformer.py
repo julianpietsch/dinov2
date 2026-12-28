@@ -50,12 +50,13 @@ def checkpoint_blocks(backbone):
     Wrap before FSDP. State-dict keys are unchanged; parameter names gain a
     ``_checkpoint_wrapped_module.`` component.
     """
-    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
 
     for blocks in backbone.blocks if backbone.chunked_blocks else [backbone.blocks]:
         for i, block in enumerate(blocks):
             if not isinstance(block, nn.Identity):  # BlockChunk pads with identities
-                blocks[i] = checkpoint_wrapper(block)
+                # explicit: torch < 2.2 defaults to the reentrant implementation
+                blocks[i] = checkpoint_wrapper(block, checkpoint_impl=CheckpointImpl.NO_REENTRANT)
 
 
 class DinoVisionTransformer(nn.Module):
