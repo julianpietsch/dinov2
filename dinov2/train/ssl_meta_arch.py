@@ -152,6 +152,11 @@ class SSLMetaArch(nn.Module):
         # dense dihedral-equivariance loss) without further meta-arch surgery.
         self.aux_losses: dict = {}
 
+        # H5 (tissue-DINO): optional observer of the self-distillation terms, called as
+        # head_monitor(outputs, micro_step, accum_steps) before the backward pass. It must not
+        # modify the tensors. None (default) => stock.
+        self.head_monitor = None
+
         # Teacher-output sums of the current gradient-accumulation window (see update_center).
         self._center_sums: dict = {}
 
@@ -431,6 +436,19 @@ class SSLMetaArch(nn.Module):
             )
             loss_dict[aux_name] = aux_term
             loss_accumulator = loss_accumulator + aux_term
+
+        if self.head_monitor is not None:  # H5
+            outputs = {
+                "teacher_temp": teacher_temp,
+                "teacher_cls": teacher_dino_softmaxed_centered_list,  # (2, B, K), matched to student_global
+                "student_global": student_global_cls_tokens_after_head,  # (2 * B, K) logits
+                "student_local": student_local_cls_tokens_after_head,  # (n_local * B, K) logits
+            }
+            if do_ibot:
+                outputs["teacher_patch"] = masked_teacher_ibot_softmaxed_centered[:n_masked_patches]
+                outputs["student_patch"] = student_global_masked_patch_tokens_after_head
+                outputs["patch_weight"] = masks_weight
+            self.head_monitor(outputs, micro_step, accum_steps)
 
         if accum_steps > 1:
             loss_accumulator = loss_accumulator / accum_steps

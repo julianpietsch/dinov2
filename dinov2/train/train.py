@@ -187,12 +187,15 @@ def do_train(
     progress_counter=None,
     freeze_gate=None,
     eval_hook=None,
+    step_hook=None,
 ):
     # H4/Stage-5 injection points (tissue-DINO). All keyword-only and default None, so an
     # un-injected call is byte-identical to stock: data_transform/collate_fn/dataset override
     # the stock construction below; progress_counter.value is bumped each step (feeds the
     # worker-side augmentation ramps); freeze_gate is forwarded to apply_optim_scheduler; and
-    # eval_hook(model, iteration) runs at the eval cadence in place of stock do_test.
+    # eval_hook(model, iteration) runs at the eval cadence in place of stock do_test;
+    # step_hook(model, iteration, grad_norms) runs after every EMA update, with the gradient
+    # norm of each student submodule before clipping (empty when optim.clip_grad is 0).
     model.train()
     inputs_dtype = torch.half
     fp16_scaler = model.fp16_scaler  # for mixed precision training
@@ -343,22 +346,26 @@ def do_train(
 
         # clip gradients
 
+        grad_norms = {}
         if fp16_scaler is not None:
             if cfg.optim.clip_grad:
                 fp16_scaler.unscale_(optimizer)
-                for v in model.student.values():
-                    v.clip_grad_norm_(cfg.optim.clip_grad)
+                for k, v in model.student.items():
+                    grad_norms[k] = v.clip_grad_norm_(cfg.optim.clip_grad)
             fp16_scaler.step(optimizer)
             fp16_scaler.update()
         else:
             if cfg.optim.clip_grad:
-                for v in model.student.values():
-                    v.clip_grad_norm_(cfg.optim.clip_grad)
+                for k, v in model.student.items():
+                    grad_norms[k] = v.clip_grad_norm_(cfg.optim.clip_grad)
             optimizer.step()
 
         # perform teacher EMA update
 
         model.update_teacher(mom)
+
+        if step_hook is not None:
+            step_hook(model, iteration, grad_norms)
 
         # logging
 
